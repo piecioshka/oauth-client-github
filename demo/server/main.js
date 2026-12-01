@@ -68,9 +68,17 @@ app.get("/auth/callback", async (req, res) => {
   }
 
   const { code, state } = req.query;
-  const response = await githubAuth.requestAccessToken({
-    code: code ? String(code) : undefined,
-  });
+  let response;
+  try {
+    response = await githubAuth.requestAccessToken({
+      code: code ? String(code) : undefined,
+    });
+  } catch {
+    // An expired or invalid code (OAuthError) restarts the flow.
+    res.redirect("/auth");
+    return;
+  }
+  // Versions <= 1.0.7 resolve with the error payload instead of throwing.
   if (response.error) {
     res.redirect("/auth");
     return;

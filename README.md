@@ -15,9 +15,10 @@
 
 - 📦 Zero runtime dependencies _(built on the native `fetch`)_
 - ⚡ Two-method API: `buildTemporaryTokenUrl()` and `requestAccessToken()`
+- 🚨 GitHub errors (e.g. `bad_verification_code`) reject with a typed `OAuthError`
 - 🧩 Framework-agnostic _(works with Express, Fastify, or bare `node:http`)_
 - 📘 TypeScript types included out of the box
-- 🔒 Supports the `state` parameter to prevent CSRF attacks
+- 🔒 Supports the `state` parameter to prevent CSRF attacks _(with a `generateState()` helper)_
 - 🧪 Covered by unit tests running in CI
 
 ## Why? 🤔
@@ -45,43 +46,98 @@ npm install oauth-client-github
 
 ```javascript
 // server.js
-const oauthClientGitHub = require("oauth-client-github");
+const session = require("express-session");
+const cookieParser = require("cookie-parser");
+const { init, generateState, OAuthError } = require("oauth-client-github");
 
-const githubAuth = oauthClientGitHub.init({
-  client_id: "",
-  client_secret: "",
+const githubAuth = init({
+  client_id: process.env.GITHUB_CLIENT_ID,
+  client_secret: process.env.GITHUB_CLIENT_SECRET,
   redirect_uri: "<host>/auth/callback",
   scope: "", // user, repo, gist, notifications, read:org, etc.
 });
 
-app.get("/auth", async (req, res) => {
-  const state = req.headers.referer;
-  const url = await githubAuth.buildTemporaryTokenUrl({ state });
+app.use(cookieParser());
+app.use(
+  session({
+    secret: process.env.SESSION_SECRET,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { httpOnly: true, secure: true, sameSite: "lax" },
+  }),
+);
+
+// Accept only same-origin paths, never a full URL (prevents an open redirect)
+function safeReturnTo(value) {
+  return typeof value === "string" &&
+    value.startsWith("/") &&
+    !value.startsWith("//") &&
+    !value.startsWith("/\\")
+    ? value
+    : "/";
+}
+
+app.get("/auth", (req, res) => {
+  // A random, single-use value stored in the session (CSRF protection)
+  const state = generateState();
+  req.session.oauthState = state;
+  req.session.returnTo = safeReturnTo(req.query.returnTo);
   // Redirect to GitHub OAuth page to authorize a user
-  res.redirect(url);
+  res.redirect(githubAuth.buildTemporaryTokenUrl({ state }));
 });
 
 app.get("/auth/callback", async (req, res) => {
   const { code, state } = req.query;
-  const response = await githubAuth.requestAccessToken({ code });
-  // Create a cookie to use it on the client-side
-  res.cookie("token", response.access_token);
-  res.redirect(state ? String(state) : "/");
+  const expectedState = req.session.oauthState;
+  delete req.session.oauthState;
+  if (!expectedState || state !== expectedState) {
+    res.status(403).send("Invalid OAuth state");
+    return;
+  }
+
+  try {
+    const { access_token } = await githubAuth.requestAccessToken({
+      code: String(code),
+    });
+    // Keep the token away from client-side JavaScript
+    res.cookie("token", access_token, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+    });
+    res.redirect(safeReturnTo(req.session.returnTo));
+  } catch (error) {
+    if (error instanceof OAuthError) {
+      // e.g. "bad_verification_code" when the code is expired or reused
+      res.status(401).send(`GitHub OAuth error: ${error.error}`);
+      return;
+    }
+    throw error;
+  }
+});
+
+// The browser calls your server, which calls GitHub with the token
+app.get("/api/user", async (req, res) => {
+  const response = await fetch("https://api.github.com/user", {
+    headers: { Authorization: `Bearer ${req.cookies.token}` },
+  });
+  res.status(response.status).json(await response.json());
 });
 ```
 
 ```javascript
 // client.js
-const access_token = document.cookie.split("=")[1];
-
-const response = await fetch("https://api.github.com/user", {
-  headers: {
-    Authorization: `Bearer ${access_token}`,
-  },
-});
+const response = await fetch("/api/user");
 const user = await response.json();
 console.log({ user }); // A user with private data! 🎉
 ```
+
+`requestAccessToken()` resolves with an `AccessTokenResponse`
+(`access_token`, `token_type`, `scope`, and for GitHub Apps with expiring
+tokens also `refresh_token`, `expires_in`, `refresh_token_expires_in`). It
+rejects with `OAuthError` (fields `error`, `error_description`, `error_uri`,
+`status`) when GitHub returns an `error` field (GitHub answers
+`bad_verification_code` with HTTP 200) or a non-2xx status.
 
 ## Specification
 
@@ -109,10 +165,12 @@ sequenceDiagram
     Note over S: requestAccessToken({ code })
     S->>G: POST /login/oauth/access_token (payload)
     G-->>S: { "access_token": "..." }
-    S-->>C: Set cookie & 302 redirect / (state)
-    Note over C: use access_token cookie
-    C->>G: GET /user
-    G-->>C: { "login": "..." }
+    Note over S: compare state with the session
+    S-->>C: Set httpOnly cookie & 302 redirect /
+    C->>S: GET /api/user (cookie)
+    S->>G: GET /user (Bearer access_token)
+    G-->>S: { "login": "..." }
+    S-->>C: { "login": "..." }
     C-->>U: render profile
 ```
 
@@ -145,8 +203,9 @@ sequenceDiagram
 - `client_secret` - GitHub App Client Secret
 - `redirect_uri` - URL to redirect after authorization
 - `scope` - List of scopes separated by comma
-- `state` - Random string to prevent CSRF attacks (optional)
-  - Or it could be a referer to redirect user to the same page after authorization
+- `state` - Random string to prevent CSRF attacks (optional, but recommended)
+  - Create it with `generateState()`, keep it in the session and compare it in the callback
+  - Do not put a redirect target in `state`; store it in the session and allow only same-origin paths
 - `code` - Temporary code to exchange to the access token
 - `access_token` - Access token to make requests to GitHub API
 
