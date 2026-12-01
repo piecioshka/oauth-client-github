@@ -16,7 +16,8 @@
     "test": "vitest --run",
     "test:watch": "vitest",
     "precoverage": "rm -rf coverage/",
-    "coverage": "vitest --coverage --coverage.include src/"
+    "coverage": "vitest --coverage --coverage.include src/",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",
