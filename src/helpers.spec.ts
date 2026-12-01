@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { createServer, type Server } from "node:http";
 import { buildUrl, makePostRequest, OAuthError } from "./helpers";
 
 function jsonResponse(body: unknown, status = 200) {
@@ -19,6 +20,12 @@ describe("buildUrl", () => {
     const expected = "https://example.com?foo=bar&baz=qux";
     expect(buildUrl(uri, params)).toEqual(expected);
   });
+
+  it("should skip undefined and empty params", () => {
+    expect(
+      buildUrl("https://example.com", { foo: "bar", a: undefined, b: "" })
+    ).toEqual("https://example.com?foo=bar");
+  });
 });
 
 describe("makePostRequest", () => {
@@ -37,6 +44,7 @@ describe("makePostRequest", () => {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(params),
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -97,5 +105,79 @@ describe("makePostRequest", () => {
       error: "http_error",
       status: 502,
     });
+  });
+});
+
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("Expected a TCP address");
+      }
+      resolve(`http://127.0.0.1:${address.port}/`);
+    });
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  });
+}
+
+describe("makePostRequest network failures (local server)", () => {
+  it("should wrap a refused connection in OAuthError network_error", async () => {
+    const server = createServer();
+    const url = await listen(server);
+    await close(server);
+
+    const promise = makePostRequest(url, { code: "x" });
+    await expect(promise).rejects.toBeInstanceOf(OAuthError);
+    await expect(promise).rejects.toMatchObject({
+      error: "network_error",
+      status: 0,
+      cause: expect.any(Error),
+    });
+  });
+
+  it("should time out a server that never answers", async () => {
+    const server = createServer(() => {
+      // Never respond.
+    });
+    const url = await listen(server);
+    try {
+      const started = Date.now();
+      await expect(
+        makePostRequest(url, { code: "x" }, { timeoutMs: 100 })
+      ).rejects.toMatchObject({
+        name: "OAuthError",
+        error: "network_error",
+        cause: { name: "TimeoutError" },
+      });
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("should time out while reading a stalled response body", async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.write('{"access_token":');
+      // Never finish the body.
+    });
+    const url = await listen(server);
+    try {
+      await expect(
+        makePostRequest(url, { code: "x" }, { timeoutMs: 100 })
+      ).rejects.toMatchObject({
+        name: "OAuthError",
+        error: "network_error",
+      });
+    } finally {
+      await close(server);
+    }
   });
 });

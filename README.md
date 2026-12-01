@@ -137,7 +137,9 @@ console.log({ user }); // A user with private data! 🎉
 tokens also `refresh_token`, `expires_in`, `refresh_token_expires_in`). It
 rejects with `OAuthError` (fields `error`, `error_description`, `error_uri`,
 `status`) when GitHub returns an `error` field (GitHub answers
-`bad_verification_code` with HTTP 200) or a non-2xx status.
+`bad_verification_code` with HTTP 200) or a non-2xx status. A network failure
+(DNS, refused connection) or a timeout also rejects with `OAuthError`, with
+`error: "network_error"`, `status: 0` and the original error in `cause`.
 
 ## Specification
 
@@ -200,9 +202,10 @@ sequenceDiagram
 ## Parameters
 
 - `client_id` - GitHub App Client ID
-- `client_secret` - GitHub App Client Secret
+- `client_secret` - GitHub App Client Secret (kept in a private field, `client.config` and `console.log(client)` never show it)
 - `redirect_uri` - URL to redirect after authorization
-- `scope` - List of scopes separated by comma
+- `scope` - List of scopes separated by comma (optional, omitted from the URL when empty; GitHub Apps do not use it)
+- `timeoutMs` - Timeout of the token request in milliseconds (optional, default `10000`)
 - `state` - Random string to prevent CSRF attacks (optional, but recommended)
   - Create it with `generateState()`, keep it in the session and compare it in the callback
   - Do not put a redirect target in `state`; store it in the session and allow only same-origin paths

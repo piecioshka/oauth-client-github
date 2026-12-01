@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { buildUrl, makePostRequest, OAuthError, readString } from "./helpers";
+import {
+  buildUrl,
+  DEFAULT_TIMEOUT_MS,
+  makePostRequest,
+  OAuthError,
+  readString,
+} from "./helpers";
 
 export { OAuthError } from "./helpers";
 
@@ -10,8 +16,14 @@ export interface Settings {
   client_id: string;
   client_secret: string;
   redirect_uri: string;
-  scope: string;
+  /** Space or comma separated scopes. Omit it for GitHub Apps. */
+  scope?: string;
+  /** Timeout of the token request in milliseconds (default: 10000). */
+  timeoutMs?: number;
 }
+
+/** Settings without `client_secret`, safe to log. */
+export type PublicSettings = Omit<Settings, "client_secret">;
 
 export interface AccessTokenResponse {
   access_token: string;
@@ -68,35 +80,40 @@ function toAccessTokenResponse(
 }
 
 export class OAuthClientGitHub {
-  config: Settings = {
-    client_id: "",
-    client_secret: "",
-    redirect_uri: "",
-    scope: "",
-  };
+  /**
+   * Settings without `client_secret`. The secret lives in a private field,
+   * so `console.log(client)` and `JSON.stringify(client)` never print it.
+   */
+  readonly config: PublicSettings;
+
+  #clientSecret: string;
 
   constructor(settings: Settings) {
-    this.config = settings;
+    const { client_secret, ...config } = settings;
+    if (
+      config.timeoutMs !== undefined &&
+      !(Number.isFinite(config.timeoutMs) && config.timeoutMs > 0)
+    ) {
+      throw new RangeError("timeoutMs must be a positive number");
+    }
+    this.config = config;
+    this.#clientSecret = client_secret;
   }
 
   buildTemporaryTokenUrl({ state }: { state?: string | undefined } = {}) {
-    const authParams: Record<string, string> = {
+    return buildUrl(AUTH_URL, {
       client_id: this.config.client_id,
       redirect_uri: this.config.redirect_uri,
       scope: this.config.scope,
-    };
-
-    if (state) {
-      authParams.state = state;
-    }
-
-    return buildUrl(AUTH_URL, authParams);
+      state,
+    });
   }
 
   /**
    * Exchanges the temporary `code` for an access token.
    * Rejects with `OAuthError` when GitHub returns an `error` field
-   * (e.g. `bad_verification_code`) or a non-2xx status.
+   * (e.g. `bad_verification_code`) or a non-2xx status, and with
+   * `OAuthError` `network_error` when the request fails or times out.
    */
   async requestAccessToken({
     code,
@@ -108,11 +125,13 @@ export class OAuthClientGitHub {
     }
     const accessTokenParams = {
       client_id: this.config.client_id,
-      client_secret: this.config.client_secret,
+      client_secret: this.#clientSecret,
       redirect_uri: this.config.redirect_uri,
       code,
     };
-    const body = await makePostRequest(ACCESS_TOKEN_URL, accessTokenParams);
+    const body = await makePostRequest(ACCESS_TOKEN_URL, accessTokenParams, {
+      timeoutMs: this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    });
     return toAccessTokenResponse(body);
   }
 }
